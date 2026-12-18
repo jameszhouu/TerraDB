@@ -1,5 +1,6 @@
-#include "include/wal.hpp"
-
+#include "wal.hpp"
+#include <fcntl.h>
+#include <stdexcept>
 
 WAL::WAL(char* path) {
     int fd = open(path, O_WRONLY | O_APPEND | O_WRONLY, 0644);
