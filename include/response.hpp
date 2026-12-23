@@ -7,14 +7,9 @@ enum class StatusCode
     Error
 };
 
-struct Status
-{
-    StatusCode status_code;
-    std::string message;
-};
-
 struct Response
 {
-    Status status;
+    StatusCode status_code;
+    std::string status_message;
     std::optional<std::string> response;
 };
