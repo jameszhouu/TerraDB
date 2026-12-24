@@ -8,6 +8,7 @@
 class Engine
 {
 public:
+    Engine();
     Response execute(const Request &request);
     Response _get(const Request &request, Response &response);
     Response _put(const Request &request, Response &response);
