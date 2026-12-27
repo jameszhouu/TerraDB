@@ -8,6 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/.."
 TERRADB="$ROOT/terradb"
 CLI="$ROOT/cli"
+CLIENT="$ROOT/client"
 DATA_DIR="$ROOT/data"
 
 RED='\033[0;31m'
@@ -344,12 +345,75 @@ test_multiple_sequential_writes() {
     stop_cluster
 }
 
+test_linearizable_read_from_follower() {
+    printf "\n${BOLD}── 3-node: linearizable read from follower (read index) ──${NC}\n"
+
+    start_cluster 3
+    local lport; lport=$(wait_for_leader 3)
+    if [[ $lport -eq -1 ]]; then fail "linread: leader elected"; stop_cluster; return; fi
+
+    # Write through the leader.
+    cli_put $lport linkey linval >/dev/null
+    sleep 0.3
+
+    # Pick a follower port.
+    local fport=-1
+    for i in 0 1 2; do
+        local port=$((8080+i))
+        [[ $port -ne $lport ]] && { fport=$port; break; }
+    done
+    info "leader=$lport  follower=$fport"
+
+    # Linearizable GET from the follower — must see committed value.
+    local got; got=$("$CLIENT" $fport get linkey 2>/dev/null)
+    check_eq "linread: committed value visible via follower read index" "linval" "$got"
+
+    # Stale GET from the same follower should also work (data already applied).
+    local got2; got2=$("$CLIENT" $fport get linkey --stale 2>/dev/null)
+    check_eq "linread: stale GET from follower also returns value" "linval" "$got2"
+
+    stop_cluster
+}
+
+test_client_auto_redirect() {
+    printf "\n${BOLD}── 3-node: smart client auto-redirects writes to leader ──${NC}\n"
+
+    start_cluster 3
+    local lport; lport=$(wait_for_leader 3)
+    if [[ $lport -eq -1 ]]; then fail "redirect: leader elected"; stop_cluster; return; fi
+
+    # Pick a follower port.
+    local fport=-1
+    for i in 0 1 2; do
+        local port=$((8080+i))
+        [[ $port -ne $lport ]] && { fport=$port; break; }
+    done
+    info "leader=$lport  follower=$fport (sending writes to follower)"
+
+    # PUT to follower — smart client should follow the leader hint and retry.
+    check_exit "redirect: PUT to follower succeeds via auto-redirect" 0 \
+        "$CLIENT" $fport put rkey rval
+    sleep 0.3
+
+    check_eq "redirect: value readable from leader after redirect" \
+        "rval" "$(cli_get $lport rkey)"
+
+    # DEL to follower — same redirect path.
+    check_exit "redirect: DEL to follower succeeds via auto-redirect" 0 \
+        "$CLIENT" $fport del rkey
+    sleep 0.3
+
+    check_exit "redirect: key gone after redirected DEL" 1 "$CLI" $lport get rkey
+
+    stop_cluster
+}
+
 # ── Main ─────────────────────────────────────────────────────
 
 cleanup() { stop_cluster 2>/dev/null || true; }
 trap cleanup EXIT
 
-if [[ ! -x "$TERRADB" || ! -x "$CLI" ]]; then
+if [[ ! -x "$TERRADB" || ! -x "$CLI" || ! -x "$CLIENT" ]]; then
     echo "Binaries not found — run: make"
     exit 1
 fi
@@ -366,6 +430,8 @@ test_leader_failover
 test_node_rejoin_catchup
 test_persistence
 test_multiple_sequential_writes
+test_linearizable_read_from_follower
+test_client_auto_redirect
 
 printf "\n=================================\n"
 printf "${BOLD}Results:${NC} ${GREEN}%d passed${NC}  ${RED}%d failed${NC}\n" $PASS $FAIL

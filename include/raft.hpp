@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -22,6 +23,10 @@ public:
 
     // Client-facing entry point. Routes GET locally; PUT/DELETE through Raft.
     Response submit(const Request &req);
+
+    // Linearizable read: waits until last_applied >= leader's current commit_index.
+    // Returns {true, value} on success, {false, _} if the leader is unreachable.
+    std::pair<bool, std::optional<std::string>> committed_get(const std::string &key);
 
     // Current known leader id (-1 if unknown).
     int32_t current_leader() const;
@@ -72,6 +77,7 @@ private:
     AppendEntriesRsp handle_append_entries(const AppendEntriesReq &req,
                                            const std::vector<LogEntry> &entries);
     RequestVoteRsp   handle_request_vote(const RequestVoteReq &req);
+    ReadIndexRsp     handle_read_index(const ReadIndexReq &req);
 
     // ---- Leader actions ----
     void start_election();
@@ -82,6 +88,17 @@ private:
     void apply_up_to_locked(uint64_t new_commit);  // called with mu held
 
     // ---- Persistent state ----
+    // ---- Read index helpers ----
+    // Sends a heartbeat round to all peers and waits for a quorum reply,
+    // confirming this node is still the leader.  Called without mu held.
+    bool     confirm_leadership_sync();
+    // Returns commit_index after confirming leadership. 0 on failure.
+    uint64_t get_leader_read_index();
+    // Contacts the leader for its read_index (follower path).
+    uint64_t get_follower_read_index();
+    // Spins (5 ms poll) until last_applied >= target or timeout_ms elapses.
+    bool     wait_until_applied(uint64_t target, int timeout_ms);
+
     void save_persistent_state();   // called with mu held
     void load_persistent_state();   // called before threads start
 

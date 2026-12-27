@@ -10,14 +10,21 @@ CLI_SRCS = src/cli.cpp
 CLI_OBJS = $(CLI_SRCS:.cpp=.o)
 CLI = cli
 
+CLIENT_SRCS = src/client.cpp
+CLIENT_OBJS = $(CLIENT_SRCS:.cpp=.o)
+CLIENT = client
+
 .PHONY: all clean test
 
-all: $(TARGET) $(CLI)
+all: $(TARGET) $(CLI) $(CLIENT)
 
 $(TARGET): $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^
 
 $(CLI): $(CLI_OBJS)
+	$(CXX) $(LDFLAGS) -o $@ $^
+
+$(CLIENT): $(CLIENT_OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $^
 
 src/%.o: src/%.cpp
@@ -27,4 +34,4 @@ test: all
 	bash tests/run_tests.sh
 
 clean:
-	rm -f $(OBJS) $(CLI_OBJS) $(TARGET) $(CLI)
+	rm -f $(OBJS) $(CLI_OBJS) $(CLIENT_OBJS) $(TARGET) $(CLI) $(CLIENT)

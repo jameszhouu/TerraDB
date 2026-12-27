@@ -59,22 +59,45 @@ void ClientServer::handle_client(int fd)
         if (hdr.key_len && !net_read(fd, key.data(), hdr.key_len)) return;
         if (hdr.val_len && !net_read(fd, val.data(), hdr.val_len)) return;
 
-        Request req;
-        req.operation = static_cast<Operation>(hdr.op);
-        req.key       = std::move(key);
-        if (hdr.val_len) req.value = std::move(val);
-
-        Response resp = raft.submit(req);
-
-        // Send response: status leader_hint data_len data
-        uint32_t status = (resp.status_code == StatusCode::Ok) ? 0 : 1;
-        // Parse "not leader" message to detect redirect.
-        if (status == 1 && resp.status_message.rfind("not leader", 0) == 0)
-            status = 2;
-
+        // op=3: linearizable GET — served from local state machine only after
+        // confirming the leader's commit_index has been applied here.
+        uint32_t status;
         int32_t  leader = raft.current_leader();
-        std::string data = resp.response.value_or(
-            (status != 0) ? resp.status_message : "");
+        std::string data;
+
+        if (hdr.op == 3)
+        {
+            auto [ok, val_opt] = raft.committed_get(key);
+            if (!ok)
+            {
+                status = 1;
+                data   = "read index unavailable: leader unreachable";
+            }
+            else if (!val_opt)
+            {
+                status = 1;
+                data   = "key not found";
+            }
+            else
+            {
+                status = 0;
+                data   = *val_opt;
+            }
+        }
+        else
+        {
+            Request req;
+            req.operation = static_cast<Operation>(hdr.op);
+            req.key       = std::move(key);
+            if (hdr.val_len) req.value = std::move(val);
+
+            Response resp = raft.submit(req);
+
+            status = (resp.status_code == StatusCode::Ok) ? 0 : 1;
+            if (status == 1 && resp.status_message.rfind("not leader", 0) == 0)
+                status = 2;
+            data = resp.response.value_or((status != 0) ? resp.status_message : "");
+        }
 
         struct { uint32_t status; int32_t leader_hint; uint32_t data_len; } rsp_hdr{
             status, leader, static_cast<uint32_t>(data.size())

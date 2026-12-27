@@ -572,10 +572,180 @@ void RaftNode::handle_peer_connection(int fd)
             net_write(fd, &rsp, sizeof(rsp));
             break;
         }
+        case RpcType::ReadIndex:
+        {
+            ReadIndexReq req{};
+            if (!net_read(fd, &req, sizeof(req))) return;
+
+            auto rsp = handle_read_index(req);
+            RpcHeader rsp_hdr{static_cast<uint32_t>(RpcType::ReadIndexRsp), sizeof(rsp)};
+            net_write(fd, &rsp_hdr, sizeof(rsp_hdr));
+            net_write(fd, &rsp, sizeof(rsp));
+            break;
+        }
         default:
             return;
         }
     }
+}
+
+// ============================================================
+//  Read index (linearizable reads — Raft §6.4)
+// ============================================================
+
+// Sends a no-op heartbeat to all peers and waits for a quorum reply.
+// Returns true only if this node is confirmed as leader after the round.
+bool RaftNode::confirm_leadership_sync()
+{
+    uint64_t term, leader_snap, prev_idx, prev_term, commit;
+    std::vector<NodeConfig> peers_snap;
+    {
+        std::lock_guard lock(mu);
+        if (role != RaftRole::Leader) return false;
+        term        = current_term;
+        leader_snap = self.id;
+        commit      = commit_index;
+        prev_idx    = last_log_index();
+        prev_term   = last_log_term();
+        peers_snap  = peers;
+    }
+
+    if (peers_snap.empty()) return true;  // single-node: trivially leader
+
+    int quorum = static_cast<int>(peers_snap.size() + 1) / 2 + 1;
+    std::atomic<int> acks{1};  // self counts
+    std::vector<std::thread> threads;
+
+    for (const auto &peer : peers_snap)
+    {
+        threads.emplace_back([&, peer]() {
+            int fd = connect_to_peer(peer.host, peer.peer_port);
+            if (fd < 0) return;
+
+            AppendEntriesReq req{term, leader_snap, prev_idx, prev_term, commit, 0};
+            RpcHeader hdr{static_cast<uint32_t>(RpcType::AppendEntries), 0};
+            if (!net_write(fd, &hdr, sizeof(hdr)) || !net_write(fd, &req, sizeof(req)))
+            { ::close(fd); return; }
+
+            RpcHeader rsp_hdr{};
+            AppendEntriesRsp rsp{};
+            if (!net_read(fd, &rsp_hdr, sizeof(rsp_hdr)) || !net_read(fd, &rsp, sizeof(rsp)))
+            { ::close(fd); return; }
+            ::close(fd);
+
+            if (rsp.success) acks++;
+        });
+    }
+
+    for (auto &t : threads) t.join();
+
+    std::lock_guard lock(mu);
+    return role == RaftRole::Leader && acks.load() >= quorum;
+}
+
+// Returns the leader's commit_index after confirming leadership, or 0 on failure.
+uint64_t RaftNode::get_leader_read_index()
+{
+    if (!confirm_leadership_sync()) return 0;
+    std::lock_guard lock(mu);
+    return (role == RaftRole::Leader) ? commit_index : 0;
+}
+
+// Contacts the known leader via ReadIndex RPC to get its current commit_index.
+// Returns 0 if the leader is unknown or unreachable.
+uint64_t RaftNode::get_follower_read_index()
+{
+    int32_t  lid;
+    uint64_t term;
+    {
+        std::lock_guard lock(mu);
+        lid  = leader_id;
+        term = current_term;
+    }
+
+    if (lid < 0) return 0;
+
+    const NodeConfig *peer_cfg = nullptr;
+    for (const auto &p : peers)
+        if (static_cast<int32_t>(p.id) == lid) { peer_cfg = &p; break; }
+    if (!peer_cfg) return 0;
+
+    int fd = connect_to_peer(peer_cfg->host, peer_cfg->peer_port);
+    if (fd < 0) return 0;
+
+    ReadIndexReq req{term};
+    RpcHeader hdr{static_cast<uint32_t>(RpcType::ReadIndex), sizeof(req)};
+    if (!net_write(fd, &hdr, sizeof(hdr)) || !net_write(fd, &req, sizeof(req)))
+    { ::close(fd); return 0; }
+
+    RpcHeader rsp_hdr{};
+    ReadIndexRsp rsp{};
+    if (!net_read(fd, &rsp_hdr, sizeof(rsp_hdr)) || !net_read(fd, &rsp, sizeof(rsp)))
+    { ::close(fd); return 0; }
+    ::close(fd);
+
+    return rsp.success ? rsp.read_index : 0;
+}
+
+// Spins (5 ms poll) until last_applied >= target, or timeout_ms elapses.
+bool RaftNode::wait_until_applied(uint64_t target, int timeout_ms)
+{
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        {
+            std::lock_guard lock(mu);
+            if (last_applied >= target) return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+// Linearizable GET: obtains the leader's commit_index (read_index) then waits
+// for last_applied to reach it before reading from the state machine.
+std::pair<bool, std::optional<std::string>> RaftNode::committed_get(const std::string &key)
+{
+    bool is_leader;
+    {
+        std::lock_guard lock(mu);
+        is_leader = (role == RaftRole::Leader);
+    }
+
+    uint64_t read_index = is_leader ? get_leader_read_index()
+                                    : get_follower_read_index();
+    if (read_index == 0)
+        return {false, {}};
+
+    if (!wait_until_applied(read_index, 5000))
+        return {false, {}};
+
+    return {true, engine.get(key)};
+}
+
+// Handles an incoming ReadIndex RPC from a follower.  The leader confirms its
+// own leadership via a quorum heartbeat before returning commit_index.
+ReadIndexRsp RaftNode::handle_read_index(const ReadIndexReq &req)
+{
+    {
+        std::lock_guard lock(mu);
+        if (req.term > current_term)
+        {
+            current_term = req.term;
+            role         = RaftRole::Follower;
+            voted_for    = -1;
+            save_persistent_state();
+            return {current_term, 0, 0};
+        }
+        if (role != RaftRole::Leader)
+            return {current_term, 0, 0};
+    }
+
+    uint64_t ri = get_leader_read_index();
+    std::lock_guard lock(mu);
+    return ri ? ReadIndexRsp{current_term, ri, 1}
+              : ReadIndexRsp{current_term, 0, 0};
 }
 
 // ============================================================

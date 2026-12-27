@@ -11,6 +11,20 @@ enum class RpcType : uint32_t {
     AppendEntriesRsp = 2,
     RequestVote      = 3,
     RequestVoteRsp   = 4,
+    ReadIndex        = 5,
+    ReadIndexRsp     = 6,
+};
+
+// Sent by a follower (or directly by a client node) to the leader to obtain the
+// current commit_index after the leader has confirmed its own leadership.
+struct ReadIndexReq {
+    uint64_t term;
+};
+
+struct ReadIndexRsp {
+    uint64_t term;
+    uint64_t read_index;  // leader's commit_index after leadership is confirmed
+    uint64_t success;     // 0 = not leader / unavailable, 1 = ok
 };
 
 struct LogEntry {
