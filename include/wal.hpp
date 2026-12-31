@@ -1,34 +1,53 @@
 #pragma once
 #include "raft_types.hpp"
-#include <cerrno>
 #include <cstddef>
-#include <unistd.h>
+#include <cstdint>
+#include <string>
 #include <vector>
 
-// Internal on-disk record header.
-struct WAL_HEADER {
-    uint64_t index;
-    uint64_t term;
-    uint32_t op;
-    uint32_t key_size;
-    uint32_t value_size;
-    uint32_t _pad;  // keep struct 8-byte aligned
-};
-
+// On-disk Raft log.
+//
+// Holds every entry this node has accepted, committed or not: Raft requires an
+// entry to be durable before it is acknowledged. Commit markers record how far
+// the log was known to be committed, so a restarted node can rebuild its store
+// without waiting for a leader. Markers are only a hint and are not fsynced.
+//
+// All methods throw on I/O failure. After a throw the file state is unknown and
+// the WAL must not be used again.
 class WAL
 {
 public:
-    WAL(const char *path);
+    // Opens the log and recovers its contents. A record torn by a crash is cut
+    // off the end; damage anywhere else throws rather than dropping the
+    // acknowledged entries behind it. Files in the old committed-only format
+    // are upgraded, keeping the original as <path>.v1.bak.
+    explicit WAL(std::string path);
+    ~WAL();
+    WAL(const WAL &) = delete;
+    WAL &operator=(const WAL &) = delete;
 
-    // Append a committed log entry. Returns -1 on failure.
-    int append_entry(const LogEntry &entry);
+    // Entries found at startup. Moves them out; call once.
+    std::vector<LogEntry> take_recovered() { return std::move(recovered); }
 
-    // Read all entries from the beginning of the file.
-    std::vector<LogEntry> replay();
+    // Highest index recorded as committed.
+    uint64_t committed() const { return commit_mark; }
+
+    // Append entries and fsync once for the whole batch.
+    void append(const std::vector<LogEntry> &entries);
+
+    // Durably remove the entry at `index` and everything after it.
+    void truncate_from(uint64_t index);
+
+    void mark_committed(uint64_t index);
 
 private:
-    int fd = -1;
+    std::string           path;
+    int                   fd = -1;
+    std::vector<uint64_t> offsets;  // offsets[i] = file offset of entry i + 1
+    uint64_t              end = 0;  // file size
+    uint64_t              commit_mark = 0;
+    std::vector<LogEntry> recovered;
 
-    bool write_bytes(const void *buf, size_t len);
-    bool read_bytes(void *buf, size_t len);
+    void recover();
+    void upgrade_v1(const std::string &data);
 };

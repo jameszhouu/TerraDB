@@ -1,3 +1,11 @@
 .env
 /.vscode
-/.DS_Store
+.DS_Store
+
+# Build outputs
+*.o
+*.d
+/terradb
+/cli
+/client
+__pycache__/
