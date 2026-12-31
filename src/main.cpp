@@ -1,3 +1,4 @@
+#include "net_utils.hpp"
 #include "raft.hpp"
 #include "server.hpp"
 #include <cstdio>
@@ -47,6 +48,11 @@ static int run(int argc, char *argv[])
     for (auto &n : all_nodes)
         if (n.id != my_id) peers.push_back(n);
 
+    // Claim both ports before touching the WAL. If this node is already running,
+    // recovery could otherwise cut off a record it is in the middle of writing.
+    int client_fd = listen_on(self.client_port);
+    int peer_fd   = listen_on(self.peer_port);
+
     // WAL is per-node.
     char wal_path[256];
     snprintf(wal_path, sizeof(wal_path), "data/node_%u.wal", my_id);
@@ -54,10 +60,10 @@ static int run(int argc, char *argv[])
     WAL        wal(wal_path);
     Engine     engine;
     RaftNode   raft(self, peers, engine, wal);
-    ClientServer server(self.client_port, raft);
+    ClientServer server(raft);
 
-    raft.start();
-    server.start();
+    raft.start(peer_fd);
+    server.start(client_fd);
 
     printf("[node %u] running.  client_port=%u  peer_port=%u  cluster_size=%d\n",
            my_id, self.client_port, self.peer_port, total);

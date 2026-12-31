@@ -5,6 +5,7 @@
 #include "wal.hpp"
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <map>
 #include <memory>
@@ -19,7 +20,8 @@ public:
     RaftNode(NodeConfig self, std::vector<NodeConfig> peers, Engine &engine, WAL &wal);
     ~RaftNode();
 
-    void start();
+    // Serve peers on an already listening socket and start the background loops.
+    void start(int peer_listen_fd);
     void stop();
 
     // Client-facing entry point. Routes GET locally; PUT/DELETE through Raft.
@@ -56,6 +58,18 @@ private:
     std::vector<uint64_t> next_index;
     std::vector<uint64_t> match_index;
 
+    // Each peer has at most one sender thread, so a peer that stops responding
+    // cannot make threads pile up. Requests made meanwhile are coalesced.
+    struct PeerSender
+    {
+        bool active = false;
+        bool again  = false;  // something new to send once the current RPC ends
+        // Start time of the newest RPC in this term that the peer answered.
+        std::chrono::steady_clock::time_point last_ack{};
+    };
+    std::vector<PeerSender> senders;
+    std::condition_variable ack_cv;  // signalled when last_ack or role changes
+
     // ---- Election ----
     std::chrono::steady_clock::time_point last_heartbeat;
     int election_timeout_ms = 300;
@@ -77,7 +91,7 @@ private:
     // ---- Background loops ----
     void election_timer_loop();
     void heartbeat_loop();
-    void peer_listener_loop();
+    void peer_listener_loop(int listen_fd);
     void handle_peer_connection(int fd);
 
     // ---- RPC handlers (acquire mu internally) ----
@@ -93,7 +107,12 @@ private:
     // failed: whether they survive is now up to the next leader.
     void become_follower_locked(uint64_t term);
     void send_append_entries_to_all();
-    void send_append_entries_to_peer(size_t idx);
+    void peer_sender_loop(size_t idx);
+    // One RPC. Returns true if there is more to send right away.
+    bool send_append_entries_to_peer(size_t idx);
+    bool known_peer(uint64_t id) const;
+    // Hold off an election: a leader of at least our term is talking to us.
+    void note_leader_contact(uint64_t term);
     void try_advance_commit_locked();               // called with mu held
     void apply_up_to_locked(uint64_t new_commit);  // called with mu held
 
@@ -103,10 +122,8 @@ private:
 
     // ---- Persistent state ----
     // ---- Read index helpers ----
-    // Sends a heartbeat round to all peers and waits for a quorum reply,
-    // confirming this node is still the leader.  Called without mu held.
-    bool     confirm_leadership_sync();
-    // Returns commit_index after confirming leadership. 0 on failure.
+    // Returns commit_index once a quorum has answered an RPC sent after this
+    // call began, proving we were still leader. 0 on failure.
     uint64_t get_leader_read_index();
     // Contacts the leader for its read_index (follower path).
     uint64_t get_follower_read_index();

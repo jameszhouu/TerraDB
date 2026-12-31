@@ -35,6 +35,7 @@ src/%.o: src/%.cpp
 test: all
 	bash tests/run_tests.sh
 	python3 tests/test_durability.py
+	python3 tests/test_robustness.py
 
 clean:
 	rm -f src/*.d $(OBJS) $(CLI_OBJS) $(CLIENT_OBJS) $(TARGET) $(CLI) $(CLIENT)

@@ -89,7 +89,7 @@ class VotingPeer:
         self.sock.close()
 
 
-class Durability(unittest.TestCase):
+class NodeTestCase(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.procs = []
@@ -155,6 +155,8 @@ class Durability(unittest.TestCase):
     def put(self, key, value):
         self.assertEqual(request(PUT, key, value), (0, b""))
 
+
+class Durability(NodeTestCase):
     # -- WAL recovery --
 
     def test_survives_kill(self):

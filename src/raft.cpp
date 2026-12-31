@@ -14,6 +14,23 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+// Give up on a peer after this long without progress. Votes are short because a
+// new election cannot start until the previous round has finished.
+static constexpr int VOTE_TIMEOUT_MS       = 300;
+static constexpr int PEER_TIMEOUT_MS       = 2000;
+static constexpr int READ_INDEX_TIMEOUT_MS = 1000;
+
+// Limits for one AppendEntries request. Small batches keep heartbeats flowing
+// while a follower catches up; a single larger entry is still sent whole.
+static constexpr size_t   MAX_BATCH_ENTRIES = 1024;
+static constexpr size_t   MAX_BATCH_BYTES   = 1u << 20;
+// A follower accepts more than that, as older leaders do not split batches.
+static constexpr uint64_t MAX_REQUEST_BYTES = 256u << 20;
+
+// No real cluster gets near this. Adopting a term close to the maximum would
+// make the next election overflow it.
+static constexpr uint64_t MAX_TERM = 1ull << 62;
+
 // Once a write to disk fails we no longer know what is stored, so the only safe
 // move is to stop before acknowledging anything. The node recovers on restart.
 template <typename F>
@@ -48,6 +65,7 @@ RaftNode::RaftNode(NodeConfig self, std::vector<NodeConfig> peers, Engine &engin
 
     next_index.assign(this->peers.size(), last_log_index() + 1);
     match_index.assign(this->peers.size(), 0);
+    senders.resize(this->peers.size());
 
     last_heartbeat = std::chrono::steady_clock::now();
     election_timeout_ms = 300 + (rand() % 300);
@@ -64,11 +82,11 @@ RaftNode::~RaftNode()
 //  Lifecycle
 // ============================================================
 
-void RaftNode::start()
+void RaftNode::start(int peer_listen_fd)
 {
     election_thread      = std::thread([this] { election_timer_loop(); });
     heartbeat_thread     = std::thread([this] { heartbeat_loop(); });
-    peer_listener_thread = std::thread([this] { peer_listener_loop(); });
+    peer_listener_thread = std::thread([this, peer_listen_fd] { peer_listener_loop(peer_listen_fd); });
 }
 
 void RaftNode::stop()
@@ -76,7 +94,8 @@ void RaftNode::stop()
     if (stopped.exchange(true)) return;
     if (election_thread.joinable())  election_thread.join();
     if (heartbeat_thread.joinable()) heartbeat_thread.join();
-    peer_listener_thread.detach();   // blocked on accept(); let it die on exit
+    if (peer_listener_thread.joinable())
+        peer_listener_thread.detach();   // blocked on accept(); let it die on exit
 }
 
 // ============================================================
@@ -233,7 +252,7 @@ void RaftNode::start_election()
     for (const auto &peer : peers_snap)
     {
         threads.emplace_back([&, peer]() {
-            int fd = connect_to_peer(peer.host, peer.peer_port);
+            int fd = connect_to_peer(peer.host, peer.peer_port, VOTE_TIMEOUT_MS);
             if (fd < 0) return;
 
             RequestVoteReq rv{term, my_id, last_idx, last_t};
@@ -304,6 +323,7 @@ void RaftNode::become_leader_locked()
     leader_id = static_cast<int32_t>(self.id);
     next_index.assign(peers.size(), last_log_index() + 1);
     match_index.assign(peers.size(), 0);
+    for (auto &s : senders) s.last_ack = {};
     last_heartbeat = std::chrono::steady_clock::now();
     printf("[node %u] became leader for term %llu\n",
            self.id, (unsigned long long)current_term);
@@ -331,12 +351,15 @@ void RaftNode::become_follower_locked(uint64_t term)
     for (auto &[_, waiter] : commit_waiters)
         waiter.promise->set_value(false);
     commit_waiters.clear();
+    ack_cv.notify_all();
 }
 
 void RaftNode::append_to_log_locked(const std::vector<LogEntry> &entries)
 {
-    persist_or_die([&] { wal.append(entries); });
-    log.insert(log.end(), entries.begin(), entries.end());
+    persist_or_die([&] {
+        wal.append(entries);
+        log.insert(log.end(), entries.begin(), entries.end());
+    });
 }
 
 void RaftNode::truncate_log_locked(uint64_t from_index)
@@ -347,31 +370,55 @@ void RaftNode::truncate_log_locked(uint64_t from_index)
 
 void RaftNode::send_append_entries_to_all()
 {
-    size_t n;
+    std::lock_guard lock(mu);
+    if (role != RaftRole::Leader) return;
+    for (size_t i = 0; i < peers.size(); i++)
     {
-        std::lock_guard lock(mu);
-        if (role != RaftRole::Leader) return;
-        n = peers.size();
+        if (senders[i].active)
+        {
+            senders[i].again = true;
+            continue;
+        }
+        try
+        {
+            std::thread([this, i] { peer_sender_loop(i); }).detach();
+            senders[i].active = true;
+        }
+        catch (const std::system_error &)
+        {
+            // Out of threads; the next heartbeat tries again.
+        }
     }
-
-    std::vector<std::thread> threads;
-    threads.reserve(n);
-    for (size_t i = 0; i < n; i++)
-        threads.emplace_back([this, i] { send_append_entries_to_peer(i); });
-    for (auto &t : threads) t.detach();
 }
 
-void RaftNode::send_append_entries_to_peer(size_t idx)
+void RaftNode::peer_sender_loop(size_t idx)
+{
+    while (true)
+    {
+        bool more = send_append_entries_to_peer(idx);
+        std::lock_guard lock(mu);
+        if (!more && !senders[idx].again)
+        {
+            senders[idx].active = false;
+            return;
+        }
+        senders[idx].again = false;
+    }
+}
+
+bool RaftNode::send_append_entries_to_peer(size_t idx)
 {
     // Snapshot state under the lock.
     uint64_t term, leader_id_snap, prev_idx, prev_term, commit;
     std::vector<LogEntry> entries;
     std::string host;
     uint16_t port;
+    std::chrono::steady_clock::time_point started;
 
     {
         std::lock_guard lock(mu);
-        if (role != RaftRole::Leader) return;
+        if (role != RaftRole::Leader) return false;
+        started = std::chrono::steady_clock::now();
 
         term           = current_term;
         leader_id_snap = self.id;
@@ -382,12 +429,17 @@ void RaftNode::send_append_entries_to_peer(size_t idx)
         prev_idx  = next_index[idx] - 1;
         prev_term = term_at(prev_idx);
 
-        if (next_index[idx] <= last_log_index())
-            entries.assign(log.begin() + (long)(next_index[idx] - 1), log.end());
+        size_t bytes = 0;
+        for (size_t i = prev_idx; i < log.size() && entries.size() < MAX_BATCH_ENTRIES; i++)
+        {
+            bytes += log[i].key.size() + log[i].value.size();
+            if (!entries.empty() && bytes > MAX_BATCH_BYTES) break;
+            entries.push_back(log[i]);
+        }
     }
 
-    int fd = connect_to_peer(host, port);
-    if (fd < 0) return;
+    int fd = connect_to_peer(host, port, PEER_TIMEOUT_MS);
+    if (fd < 0) return false;
 
     AppendEntriesReq req{term, leader_id_snap, prev_idx, prev_term,
                          commit, (uint64_t)entries.size()};
@@ -403,19 +455,24 @@ void RaftNode::send_append_entries_to_peer(size_t idx)
     if (ok) ok = net_read(fd, &rsp, sizeof(rsp));
     ::close(fd);
 
-    if (!ok) return;
+    if (!ok) return false;
 
     bool commit_advanced = false;
+    bool more = false;
     {
         std::lock_guard lock(mu);
         if (rsp.term > current_term)
         {
             become_follower_locked(rsp.term);
-            return;
+            return false;
         }
         // Ignore replies to requests from an earlier term of ours: the follower's
         // log may have been rewritten since.
-        if (role != RaftRole::Leader || current_term != term) return;
+        if (role != RaftRole::Leader || current_term != term) return false;
+
+        // Any answer in our term means the peer still accepts us as leader.
+        senders[idx].last_ack = started;
+        ack_cv.notify_all();
 
         if (rsp.success)
         {
@@ -425,15 +482,18 @@ void RaftNode::send_append_entries_to_peer(size_t idx)
             uint64_t prev_commit = commit_index;
             try_advance_commit_locked();
             commit_advanced = (commit_index > prev_commit);
+            more = next_index[idx] <= last_log_index();
         }
         else
         {
+            uint64_t before = next_index[idx];
             // Back off: use the follower's match_index hint when available.
             if (rsp.match_index < next_index[idx] - 1)
                 next_index[idx] = rsp.match_index + 1;
             else if (next_index[idx] > 1)
                 next_index[idx]--;
             next_index[idx] = std::max(next_index[idx], match_index[idx] + 1);
+            more = next_index[idx] < before;
         }
     }
 
@@ -442,6 +502,7 @@ void RaftNode::send_append_entries_to_peer(size_t idx)
     // next scheduled heartbeat (100 ms).
     if (commit_advanced)
         send_append_entries_to_all();
+    return more;
 }
 
 void RaftNode::try_advance_commit_locked()
@@ -495,6 +556,18 @@ AppendEntriesRsp RaftNode::handle_append_entries(const AppendEntriesReq &req,
     if (req.term < current_term)
         return {current_term, last_log_index(), 0};
 
+    // Refuse requests no correct leader could send before they change anything.
+    if (role == RaftRole::Leader && req.term == current_term)
+        return {current_term, last_log_index(), 0};
+    uint64_t prev_term = req.prev_log_term;
+    for (size_t i = 0; i < entries.size(); i++)
+    {
+        if (entries[i].index != req.prev_log_index + 1 + i ||
+            entries[i].term < prev_term || entries[i].term > req.term)
+            return {current_term, last_log_index(), 0};
+        prev_term = entries[i].term;
+    }
+
     become_follower_locked(req.term);
     leader_id = static_cast<int32_t>(req.leader_id);
     last_heartbeat = std::chrono::steady_clock::now();
@@ -507,6 +580,9 @@ AppendEntriesRsp RaftNode::handle_append_entries(const AppendEntriesReq &req,
 
         if (term_at(req.prev_log_index) != req.prev_log_term)
         {
+            // Committed entries never conflict with a correct leader's log.
+            if (req.prev_log_index <= commit_index)
+                return {current_term, last_log_index(), 0};
             // Conflict: truncate back to before the conflicting entry.
             truncate_log_locked(req.prev_log_index);
             return {current_term, last_log_index(), 0};
@@ -514,10 +590,6 @@ AppendEntriesRsp RaftNode::handle_append_entries(const AppendEntriesReq &req,
     }
 
     // Append / reconcile new entries.
-    for (size_t i = 0; i < entries.size(); i++)
-        if (entries[i].index != req.prev_log_index + 1 + i)
-            return {current_term, last_log_index(), 0};  // malformed request
-
     size_t first_new = 0;
     while (first_new < entries.size() &&
            entries[first_new].index <= last_log_index() &&
@@ -526,9 +598,12 @@ AppendEntriesRsp RaftNode::handle_append_entries(const AppendEntriesReq &req,
 
     if (first_new < entries.size())
     {
+        if (entries[first_new].index <= commit_index)
+            return {current_term, last_log_index(), 0};
         if (entries[first_new].index <= last_log_index())
             truncate_log_locked(entries[first_new].index);  // conflicting suffix
         append_to_log_locked({entries.begin() + static_cast<long>(first_new), entries.end()});
+        last_heartbeat = std::chrono::steady_clock::now();  // the fsync may have been slow
     }
 
     // Only this prefix is known to match the leader. Anything we hold beyond it
@@ -580,34 +655,25 @@ RequestVoteRsp RaftNode::handle_request_vote(const RequestVoteReq &req)
 //  Peer listener
 // ============================================================
 
-void RaftNode::peer_listener_loop()
+void RaftNode::peer_listener_loop(int listen_fd)
 {
-    int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) { perror("socket"); return; }
-
-    int opt = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port        = htons(self.peer_port);
-
-    if (bind(server_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0)
-    { perror("bind"); ::close(server_fd); return; }
-
-    listen(server_fd, 16);
-    printf("[node %u] peer listener on port %u\n", self.id, self.peer_port);
-
     while (!stopped)
-    {
-        int fd = ::accept(server_fd, nullptr, nullptr);
-        if (fd < 0) continue;
-        std::thread([this, fd] { handle_peer_connection(fd); ::close(fd); }).detach();
-    }
-    ::close(server_fd);
+        accept_and_serve(listen_fd, [this](int fd) { handle_peer_connection(fd); });
 }
 
+bool RaftNode::known_peer(uint64_t id) const
+{
+    return std::any_of(peers.begin(), peers.end(),
+                       [&](const NodeConfig &p) { return p.id == id; });
+}
+
+void RaftNode::note_leader_contact(uint64_t term)
+{
+    std::lock_guard lock(mu);
+    if (term >= current_term) last_heartbeat = std::chrono::steady_clock::now();
+}
+
+// A malformed request closes the connection.
 void RaftNode::handle_peer_connection(int fd)
 {
     while (true)
@@ -622,9 +688,20 @@ void RaftNode::handle_peer_connection(int fd)
             AppendEntriesReq req{};
             if (!net_read(fd, &req, sizeof(req))) return;
 
-            std::vector<LogEntry> entries(req.entry_count);
-            for (auto &e : entries)
-                if (!read_log_entry(fd, e)) return;
+            if (req.term > MAX_TERM || !known_peer(req.leader_id)) return;
+
+            // Do not size anything from entry_count: it may be garbage.
+            std::vector<LogEntry> entries;
+            uint64_t bytes = 0;
+            for (uint64_t i = 0; i < req.entry_count; i++)
+            {
+                LogEntry e;
+                // A large entry can take longer to arrive than an election timeout.
+                if (!read_log_entry(fd, e, [&] { note_leader_contact(req.term); })) return;
+                bytes += sizeof(e) + e.key.size() + e.value.size();
+                if (bytes > MAX_REQUEST_BYTES) return;
+                entries.push_back(std::move(e));
+            }
 
             auto rsp = handle_append_entries(req, entries);
             RpcHeader rsp_hdr{static_cast<uint32_t>(RpcType::AppendEntriesRsp), sizeof(rsp)};
@@ -636,6 +713,7 @@ void RaftNode::handle_peer_connection(int fd)
         {
             RequestVoteReq req{};
             if (!net_read(fd, &req, sizeof(req))) return;
+            if (req.term > MAX_TERM || !known_peer(req.candidate_id)) return;
 
             auto rsp = handle_request_vote(req);
             RpcHeader rsp_hdr{static_cast<uint32_t>(RpcType::RequestVoteRsp), sizeof(rsp)};
@@ -647,6 +725,7 @@ void RaftNode::handle_peer_connection(int fd)
         {
             ReadIndexReq req{};
             if (!net_read(fd, &req, sizeof(req))) return;
+            if (req.term > MAX_TERM) return;
 
             auto rsp = handle_read_index(req);
             RpcHeader rsp_hdr{static_cast<uint32_t>(RpcType::ReadIndexRsp), sizeof(rsp)};
@@ -664,65 +743,34 @@ void RaftNode::handle_peer_connection(int fd)
 //  Read index (linearizable reads — Raft §6.4)
 // ============================================================
 
-// Sends a no-op heartbeat to all peers and waits for a quorum reply.
-// Returns true only if this node is confirmed as leader after the round.
-bool RaftNode::confirm_leadership_sync()
-{
-    uint64_t term, leader_snap, prev_idx, prev_term, commit;
-    std::vector<NodeConfig> peers_snap;
-    {
-        std::lock_guard lock(mu);
-        if (role != RaftRole::Leader) return false;
-        term        = current_term;
-        leader_snap = self.id;
-        commit      = commit_index;
-        prev_idx    = last_log_index();
-        prev_term   = last_log_term();
-        peers_snap  = peers;
-    }
-
-    if (peers_snap.empty()) return true;  // single-node: trivially leader
-
-    int quorum = static_cast<int>(peers_snap.size() + 1) / 2 + 1;
-    std::atomic<int> acks{1};  // self counts
-    std::vector<std::thread> threads;
-
-    for (const auto &peer : peers_snap)
-    {
-        threads.emplace_back([&, peer]() {
-            int fd = connect_to_peer(peer.host, peer.peer_port);
-            if (fd < 0) return;
-
-            AppendEntriesReq req{term, leader_snap, prev_idx, prev_term, commit, 0};
-            RpcHeader hdr{static_cast<uint32_t>(RpcType::AppendEntries), 0};
-            if (!net_write(fd, &hdr, sizeof(hdr)) || !net_write(fd, &req, sizeof(req)))
-            { ::close(fd); return; }
-
-            RpcHeader rsp_hdr{};
-            AppendEntriesRsp rsp{};
-            if (!net_read(fd, &rsp_hdr, sizeof(rsp_hdr)) || !net_read(fd, &rsp, sizeof(rsp)))
-            { ::close(fd); return; }
-            ::close(fd);
-
-            if (rsp.success) acks++;
-        });
-    }
-
-    for (auto &t : threads) t.join();
-
-    std::lock_guard lock(mu);
-    return role == RaftRole::Leader && current_term == term && acks.load() >= quorum;
-}
-
-// Returns the leader's commit_index after confirming leadership, or 0 on failure.
+// The caller may read once last_applied reaches the returned index. Waits for a
+// quorum only, so an unresponsive minority does not hold up reads.
 uint64_t RaftNode::get_leader_read_index()
 {
-    if (!confirm_leadership_sync()) return 0;
-    std::lock_guard lock(mu);
-    // Until an entry of our own term commits, commit_index may lag behind what
-    // the previous leader committed, and a read could miss it (Raft §6.4).
-    if (role != RaftRole::Leader || term_at(commit_index) != current_term) return 0;
-    return commit_index;
+    uint64_t term, read_index;
+    const auto began = std::chrono::steady_clock::now();
+    {
+        std::lock_guard lock(mu);
+        // Until an entry of our own term commits, commit_index may lag behind what
+        // the previous leader committed, and a read could miss it (Raft §6.4).
+        if (role != RaftRole::Leader || term_at(commit_index) != current_term) return 0;
+        term       = current_term;
+        read_index = commit_index;
+    }
+    if (peers.empty()) return read_index;  // single-node: trivially leader
+
+    send_append_entries_to_all();
+
+    std::unique_lock lock(mu);
+    auto deposed   = [&] { return role != RaftRole::Leader || current_term != term; };
+    auto confirmed = [&] {
+        auto acks = std::count_if(senders.begin(), senders.end(),
+                                  [&](const PeerSender &p) { return p.last_ack >= began; });
+        return static_cast<size_t>(acks) + 1 > (peers.size() + 1) / 2;
+    };
+    ack_cv.wait_until(lock, began + std::chrono::milliseconds(READ_INDEX_TIMEOUT_MS),
+                      [&] { return deposed() || confirmed(); });
+    return !deposed() && confirmed() ? read_index : 0;
 }
 
 // Contacts the known leader via ReadIndex RPC to get its current commit_index.
@@ -744,7 +792,7 @@ uint64_t RaftNode::get_follower_read_index()
         if (static_cast<int32_t>(p.id) == lid) { peer_cfg = &p; break; }
     if (!peer_cfg) return 0;
 
-    int fd = connect_to_peer(peer_cfg->host, peer_cfg->peer_port);
+    int fd = connect_to_peer(peer_cfg->host, peer_cfg->peer_port, PEER_TIMEOUT_MS);
     if (fd < 0) return 0;
 
     ReadIndexReq req{term};

@@ -9,18 +9,20 @@
 //   Request:  op(4) key_len(4) val_len(4) key val
 //   Response: status(4) leader_hint(4) data_len(4) data
 //
+// Keys over MAX_KEY_SIZE and values over MAX_VALUE_SIZE are refused.
+//
 // status: 0=ok 1=error 2=not_leader
 class ClientServer
 {
 public:
-    ClientServer(uint16_t port, RaftNode &raft);
+    explicit ClientServer(RaftNode &raft);
     ~ClientServer();
 
-    void start();
+    // Serve clients on an already listening socket.
+    void start(int listen_fd);
     void stop();
 
 private:
-    uint16_t   port;
     RaftNode  &raft;
     int        server_fd = -1;
     std::atomic<bool> stopped{false};

@@ -7,25 +7,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-ClientServer::ClientServer(uint16_t port, RaftNode &raft)
-    : port(port), raft(raft) {}
+ClientServer::ClientServer(RaftNode &raft) : raft(raft) {}
 
 ClientServer::~ClientServer() { stop(); }
 
-void ClientServer::start()
+void ClientServer::start(int listen_fd)
 {
-    server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    int opt = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family      = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port        = htons(port);
-    bind(server_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-    listen(server_fd, 32);
-
-    printf("[client server] listening on port %u\n", port);
+    server_fd = listen_fd;
     listener_thread = std::thread([this] { listener_loop(); });
 }
 
@@ -39,11 +27,7 @@ void ClientServer::stop()
 void ClientServer::listener_loop()
 {
     while (!stopped)
-    {
-        int fd = ::accept(server_fd, nullptr, nullptr);
-        if (fd < 0) continue;
-        std::thread([this, fd] { handle_client(fd); ::close(fd); }).detach();
-    }
+        accept_and_serve(server_fd, [this](int fd) { handle_client(fd); });
 }
 
 void ClientServer::handle_client(int fd)
@@ -54,10 +38,22 @@ void ClientServer::handle_client(int fd)
         struct { uint32_t op, key_len, val_len; } hdr{};
         if (!net_read(fd, &hdr, sizeof(hdr))) return;
 
-        std::string key(hdr.key_len, '\0');
-        std::string val(hdr.val_len, '\0');
-        if (hdr.key_len && !net_read(fd, key.data(), hdr.key_len)) return;
-        if (hdr.val_len && !net_read(fd, val.data(), hdr.val_len)) return;
+        if (hdr.key_len > MAX_KEY_SIZE || hdr.val_len > MAX_VALUE_SIZE)
+        {
+            // Skip the payload so the connection stays usable.
+            if (!net_discard(fd, uint64_t{hdr.key_len} + hdr.val_len)) return;
+            const std::string msg = "key or value too large";
+            struct { uint32_t status; int32_t leader_hint; uint32_t data_len; } err{
+                1, raft.current_leader(), static_cast<uint32_t>(msg.size())
+            };
+            if (!net_write(fd, &err, sizeof(err)) ||
+                !net_write(fd, msg.data(), msg.size())) return;
+            continue;
+        }
+
+        std::string key, val;
+        if (!net_read_string(fd, key, hdr.key_len)) return;
+        if (!net_read_string(fd, val, hdr.val_len)) return;
 
         // op=3: linearizable GET — served from local state machine only after
         // confirming the leader's commit_index has been applied here.
