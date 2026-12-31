@@ -2,6 +2,7 @@
 #include "engine.hpp"
 #include "raft_types.hpp"
 #include "response.hpp"
+#include "wal.hpp"
 #include <atomic>
 #include <chrono>
 #include <future>
@@ -15,7 +16,7 @@
 class RaftNode
 {
 public:
-    RaftNode(NodeConfig self, std::vector<NodeConfig> peers, Engine &engine);
+    RaftNode(NodeConfig self, std::vector<NodeConfig> peers, Engine &engine, WAL &wal);
     ~RaftNode();
 
     void start();
@@ -36,6 +37,7 @@ private:
     NodeConfig              self;
     std::vector<NodeConfig> peers;
     Engine                 &engine;
+    WAL                    &wal;   // protected by mu; mirrors `log` on disk
 
     // ---- Raft persistent state (protected by mu) ----
     uint64_t current_term = 0;
@@ -59,7 +61,12 @@ private:
     int election_timeout_ms = 300;
 
     // ---- Commit waiters (leader) ----
-    std::map<uint64_t, std::shared_ptr<std::promise<bool>>> commit_waiters;
+    struct CommitWaiter
+    {
+        uint64_t term;  // the slot may be refilled by another leader's entry
+        std::shared_ptr<std::promise<bool>> promise;
+    };
+    std::map<uint64_t, CommitWaiter> commit_waiters;
 
     // ---- Lifecycle ----
     std::atomic<bool> stopped{false};
@@ -82,10 +89,17 @@ private:
     // ---- Leader actions ----
     void start_election();
     void become_leader_locked();                    // called with mu held
+    // Step down, adopting `term` if it is newer. Pending client writes are
+    // failed: whether they survive is now up to the next leader.
+    void become_follower_locked(uint64_t term);
     void send_append_entries_to_all();
     void send_append_entries_to_peer(size_t idx);
     void try_advance_commit_locked();               // called with mu held
     void apply_up_to_locked(uint64_t new_commit);  // called with mu held
+
+    // ---- Log changes: durable on return, called with mu held ----
+    void append_to_log_locked(const std::vector<LogEntry> &entries);
+    void truncate_log_locked(uint64_t from_index);
 
     // ---- Persistent state ----
     // ---- Read index helpers ----

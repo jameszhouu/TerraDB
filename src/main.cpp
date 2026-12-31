@@ -3,9 +3,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
+#include <exception>
+#include <string>
 #include <sys/stat.h>
+#include <unistd.h>
 
-int main(int argc, char *argv[])
+static int run(int argc, char *argv[])
 {
     setbuf(stdout, nullptr);  // immediate output even when redirected to file
 
@@ -26,6 +29,9 @@ int main(int argc, char *argv[])
         return 1;
     }
 
+    // A connection closed by the other side must fail that write, not kill us.
+    signal(SIGPIPE, SIG_IGN);
+
     // Ensure data directory exists.
     mkdir("data", 0755);
 
@@ -45,8 +51,9 @@ int main(int argc, char *argv[])
     char wal_path[256];
     snprintf(wal_path, sizeof(wal_path), "data/node_%u.wal", my_id);
 
-    Engine     engine(wal_path);
-    RaftNode   raft(self, peers, engine);
+    WAL        wal(wal_path);
+    Engine     engine;
+    RaftNode   raft(self, peers, engine, wal);
     ClientServer server(self.client_port, raft);
 
     raft.start();
@@ -65,7 +72,21 @@ int main(int argc, char *argv[])
     sigwait(&set, &sig);
 
     printf("\n[node %u] shutting down\n", my_id);
-    server.stop();
-    raft.stop();
-    return 0;
+    // Everything acknowledged is already on disk, so exit without destroying
+    // objects that detached connection threads may still be using.
+    _exit(0);
+}
+
+
+int main(int argc, char *argv[])
+{
+    try
+    {
+        return run(argc, argv);
+    }
+    catch (const std::exception &e)
+    {
+        fprintf(stderr, "fatal: %s\n", e.what());
+        return 1;
+    }
 }

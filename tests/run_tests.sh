@@ -6,10 +6,13 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$SCRIPT_DIR/.."
+# Nodes write to ./data, so run them away from any real data in the repo.
+WORK_DIR="$(mktemp -d)" && [[ -n "$WORK_DIR" ]] || exit 1
+cd "$WORK_DIR" || exit 1
 TERRADB="$ROOT/terradb"
 CLI="$ROOT/cli"
 CLIENT="$ROOT/client"
-DATA_DIR="$ROOT/data"
+DATA_DIR="$WORK_DIR/data"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -410,7 +413,7 @@ test_client_auto_redirect() {
 
 # ── Main ─────────────────────────────────────────────────────
 
-cleanup() { stop_cluster 2>/dev/null || true; }
+cleanup() { stop_cluster 2>/dev/null || true; rm -rf -- "${WORK_DIR:?}"; }
 trap cleanup EXIT
 
 if [[ ! -x "$TERRADB" || ! -x "$CLI" || ! -x "$CLIENT" ]]; then

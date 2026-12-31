@@ -1,5 +1,5 @@
 CXX      = clang++
-CXXFLAGS = -std=c++20 -Wall -Wextra -Iinclude -O2 -pthread
+CXXFLAGS = -std=c++20 -Wall -Wextra -Iinclude -O2 -pthread -MMD -MP
 LDFLAGS  = -pthread
 
 SRCS = src/engine.cpp src/wal.cpp src/raft.cpp src/server.cpp src/main.cpp
@@ -30,8 +30,11 @@ $(CLIENT): $(CLIENT_OBJS)
 src/%.o: src/%.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
+-include $(OBJS:.o=.d) $(CLI_OBJS:.o=.d) $(CLIENT_OBJS:.o=.d)
+
 test: all
 	bash tests/run_tests.sh
+	python3 tests/test_durability.py
 
 clean:
-	rm -f $(OBJS) $(CLI_OBJS) $(CLIENT_OBJS) $(TARGET) $(CLI) $(CLIENT)
+	rm -f src/*.d $(OBJS) $(CLI_OBJS) $(CLIENT_OBJS) $(TARGET) $(CLI) $(CLIENT)
